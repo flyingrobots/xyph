@@ -17,6 +17,11 @@ export interface QuestCone {
   readonly policies: Policy[];
 }
 
+/** Input loss can occur below the read budget, for example on a dangling edge. */
+export interface QuestConeRead extends BoundedRead<QuestCone> {
+  readonly incompleteInputs?: true;
+}
+
 export interface QuestReadPort {
-  getQuestCone(questId: string): Promise<BoundedRead<QuestCone> | null>;
+  getQuestCone(questId: string): Promise<QuestConeRead | null>;
 }

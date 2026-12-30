@@ -112,6 +112,7 @@ import {
 } from '../domain/entities/Policy.js';
 import type { GraphPort } from '../ports/GraphPort.js';
 import { WarpQuestReadAdapter } from './warp/optics/WarpQuestReadAdapter.js';
+import { projectQuestCoverage, type QuestCoverageProfile } from '../domain/services/QuestCoverage.js';
 import { QuestCompletionEvaluator } from '../domain/services/QuestCompletionEvaluator.js';
 import { WarpCampaignPolicyReadAdapter } from './warp/optics/WarpCampaignPolicyReadAdapter.js';
 import { toNeighborEntries, worldlineNeighbors, type NeighborEntry } from './helpers/isNeighborEntry.js';
@@ -211,6 +212,7 @@ export function createObservedGraphProjection(graphPort: GraphPort): ObservedGra
 export function createObservedGraphProjectionFromGraph(
   graph: ObservedProjectionGraph,
   opts?: {
+    coverage?: QuestCoverageProfile;
     syncCoverage?: boolean;
     logger?: LoggerPort;
   },
@@ -767,6 +769,7 @@ class ObservedGraphProjectionImpl implements ObservedGraphProjection {
   constructor(
     private readonly graphProvider: () => Promise<ObservedProjectionGraph>,
     private readonly readOptions: {
+      coverage?: QuestCoverageProfile;
       syncCoverage?: boolean;
       logger?: LoggerPort;
     } = {},
@@ -2797,10 +2800,14 @@ class ObservedGraphProjectionImpl implements ObservedGraphProjection {
       accessorId: 'system',
       role: 'agent',
     });
-    const evaluator = new QuestCompletionEvaluator();
     const coneResult = await questReader.getQuestCone(quest.id);
-    if (coneResult) {
-      quest.computedCompletion = evaluator.evaluate(coneResult.value);
+    const coverage = this.readOptions.coverage
+      ? projectQuestCoverage(quest.id, coneResult, this.readOptions.coverage(quest.id))
+      : undefined;
+    if (coverage) {
+      quest.computedCompletion = coverage.completion;
+    } else if (coneResult) {
+      quest.computedCompletion = new QuestCompletionEvaluator().evaluate(coneResult.value);
     }
 
     const reviewIds = new Set(reviews.map((entry) => entry.id));
@@ -2832,6 +2839,7 @@ class ObservedGraphProjectionImpl implements ObservedGraphProjection {
     return {
       id: quest.id,
       quest,
+      ...(coverage ? { coverage } : {}),
       campaign,
       intent,
       scroll,

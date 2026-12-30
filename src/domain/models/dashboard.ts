@@ -17,6 +17,7 @@ import type {
   AiSuggestionResolutionKind,
   AiSuggestionStatus,
 } from '../entities/AiSuggestion.js';
+import type { QuestCoverage } from '../services/QuestCoverage.js';
 import type { LayerScore } from '../services/analysis/types.js';
 
 export type { ApprovalGateStatus };
@@ -326,6 +327,7 @@ export interface QuestTimelineEntry {
 }
 
 export interface QuestDetail {
+  coverage?: QuestCoverage;
   id: string;
   quest: QuestNode;
   campaign?: CampaignNode;
