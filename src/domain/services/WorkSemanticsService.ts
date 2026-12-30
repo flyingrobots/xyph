@@ -21,7 +21,7 @@ import type { ReadinessAssessment } from './ReadinessService.js';
 export type WorkAttentionState = 'none' | 'review' | 'ready' | 'blocked';
 export type ExpectedActor = 'human' | 'agent' | 'either' | 'system' | 'unknown';
 export type Claimability = 'claimable' | 'claimed-by-self' | 'claimed-by-other' | 'not-claimable';
-export type EvidenceVerdict = 'satisfied' | 'partial' | 'missing' | 'failing' | 'untracked';
+export type EvidenceVerdict = 'insufficient' | 'satisfied' | 'partial' | 'missing' | 'failing' | 'untracked';
 export type ShapingState = 'backlog-attention' | 'governed-case';
 
 export interface RequirementSemantics {
@@ -40,6 +40,8 @@ export interface AcceptanceCriterionSemantics {
 }
 
 export interface EvidenceSummary {
+  /** In a partial reading, counts describe only the visible observations. */
+  coverage?: QuestDetail['coverage'];
   verdict: EvidenceVerdict;
   totalEvidence: number;
   criterionCount: number;
@@ -177,7 +179,7 @@ function buildQuestClaimability(quest: QuestNode, agentId: string): Claimability
 }
 
 function buildCriterionState(detail: QuestDetail): AcceptanceCriterionSemantics[] {
-  const completion = detail.quest.computedCompletion;
+  const completion = detail.coverage ? detail.coverage.completion : detail.quest.computedCompletion;
   const failing = new Set(completion?.failingCriterionIds ?? []);
   const linkedOnly = new Set(completion?.linkedOnlyCriterionIds ?? []);
   const missing = new Set(completion?.missingCriterionIds ?? []);
@@ -203,7 +205,11 @@ function buildEvidenceSummary(detail: QuestDetail, criteria: AcceptanceCriterion
   const missingCount = criteria.filter((criterion) => criterion.state === 'missing').length;
   const failingCount = criteria.filter((criterion) => criterion.state === 'failing').length;
   let verdict: EvidenceVerdict = 'untracked';
-  if (criteria.length === 0 && detail.evidence.length === 0) {
+  if (detail.coverage?.verdict === 'INSUFFICIENT_EVIDENCE') {
+    verdict = 'insufficient';
+  } else if (detail.coverage?.verdict === 'MISSING' && criteria.length === 0) {
+    verdict = 'missing';
+  } else if (criteria.length === 0 && detail.evidence.length === 0) {
     verdict = 'untracked';
   } else if (failingCount > 0) {
     verdict = 'failing';
@@ -216,6 +222,7 @@ function buildEvidenceSummary(detail: QuestDetail, criteria: AcceptanceCriterion
   }
   return {
     verdict,
+    ...(detail.coverage ? { coverage: detail.coverage } : {}),
     totalEvidence: detail.evidence.length,
     criterionCount: criteria.length,
     satisfiedCount,
@@ -227,7 +234,10 @@ function buildEvidenceSummary(detail: QuestDetail, criteria: AcceptanceCriterion
 
 function buildQuestMissingEvidence(detail: QuestDetail, criteria: AcceptanceCriterionSemantics[]): string[] {
   const byId = new Map(criteria.map((criterion) => [criterion.id, criterion] as const));
-  const completion = detail.quest.computedCompletion;
+  const completion = detail.coverage ? detail.coverage.completion : detail.quest.computedCompletion;
+  if (detail.coverage?.verdict === 'INSUFFICIENT_EVIDENCE') {
+    return ['Insufficient evidence to judge this quest. Check the read coverage.'];
+  }
   const messages: string[] = [];
   for (const criterionId of completion?.missingCriterionIds ?? []) {
     const criterion = byId.get(criterionId);
