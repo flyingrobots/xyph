@@ -5,6 +5,7 @@ import type {
   GraphMeta,
   GraphSnapshot,
   QuestNode,
+  QuestDetail,
   RequirementNode,
   CriterionNode,
   EvidenceNode,
@@ -12,6 +13,7 @@ import type {
 } from '../models/dashboard.js';
 import type { GraphPort } from '../../ports/GraphPort.js';
 import type { OperationalReadPort, OperationalReadSession } from '../../ports/OperationalReadPort.js';
+import { projectQuestCoverage, type QuestCoverageProfile } from './QuestCoverage.js';
 import type { QuestReadPort } from '../../ports/QuestReadPort.js';
 import { liveObservation } from '../../ports/ObservationPort.js';
 import type { RoadmapQueryPort } from '../../ports/RoadmapPort.js';
@@ -241,6 +243,7 @@ export class AgentBriefingService {
     private readonly readPort: OperationalReadPort,
     private readonly questReadPort: QuestReadPort,
     doctor?: Pick<DoctorService, 'run'>,
+    private readonly coverage?: QuestCoverageProfile,
   ) {
     this.readiness = new ReadinessService(roadmap);
     this.doctor = doctor ?? new DoctorService(graphPort, roadmap);
@@ -355,113 +358,17 @@ export class AgentBriefingService {
     return { readSession, snapshot };
   }
 
-  private async buildWorkSummaries(
-    quests: QuestNode[],
-    snapshot: GraphSnapshot,
-  ): Promise<AgentWorkSummary[]> {
-    const summaries = await Promise.all(quests.map(async (quest) => {
-      const readiness = await this.readiness.assess(quest.id, { transition: false });
-      const dependency = buildAgentDependencyContext(snapshot, quest);
-      const recommendations = await this.recommender.recommendForQuest(quest, readiness, dependency);
-      const cone = await this.questReadPort.getQuestCone(quest.id);
-      const requirements: RequirementNode[] = [];
-      const criteria: CriterionNode[] = [];
-      const evidence: EvidenceNode[] = [];
-      const policies: PolicyNode[] = [];
-
-      if (cone?.value) {
-        for (const reqEntry of cone.value.requirements) {
-          const critIds = reqEntry.criteria.map((c) => c.criterion.id);
-          requirements.push({
-            id: reqEntry.requirement.id,
-            description: reqEntry.requirement.description,
-            kind: reqEntry.requirement.kind,
-            priority: reqEntry.requirement.priority,
-            taskIds: [quest.id],
-            criterionIds: critIds,
-          });
-
-          for (const critEntry of reqEntry.criteria) {
-            const evIds = critEntry.evidence.map((e) => e.id);
-            criteria.push({
-              id: critEntry.criterion.id,
-              description: critEntry.criterion.description,
-              verifiable: critEntry.criterion.verifiable,
-              requirementId: reqEntry.requirement.id,
-              evidenceIds: evIds,
-            });
-
-            for (const ev of critEntry.evidence) {
-              evidence.push({
-                id: ev.id,
-                kind: ev.kind,
-                result: ev.result,
-                producedAt: ev.producedAt,
-                producedBy: ev.producedBy,
-                criterionId: critEntry.criterion.id,
-                artifactHash: ev.artifactHash,
-              });
-            }
-          }
-        }
-
-        for (const pol of cone.value.policies) {
-          policies.push({
-            id: pol.id,
-            coverageThreshold: pol.coverageThreshold,
-            requireAllCriteria: pol.requireAllCriteria,
-            requireEvidence: pol.requireEvidence,
-            allowManualSeal: pol.allowManualSeal,
-          });
-        }
-      }
-
-      return {
-        quest: toAgentQuestRef(quest),
-        dependency,
-        nextAction: recommendations[0] ?? null,
-        semantics: buildQuestWorkSemantics({
-          detail: {
-            id: quest.id,
-            quest,
-            reviews: [],
-            decisions: [],
-            stories: [],
-            requirements,
-            criteria,
-            evidence,
-            policies,
-            documents: [],
-            comments: [],
-            timeline: [],
-          },
-          readiness,
-          dependency,
-          recommendedActions: recommendations,
-          agentId: this.agentId,
-        }),
-      } satisfies AgentWorkSummary;
-    }));
-
-    summaries.sort((a, b) => a.quest.id.localeCompare(b.quest.id));
-    return summaries;
-  }
-
-  private async buildQuestCandidates(
-    quest: QuestNode,
-    snapshot: GraphSnapshot,
-  ): Promise<AgentNextCandidate[]> {
-    const readiness = await this.readiness.assess(quest.id, { transition: false });
-    const dependency = buildAgentDependencyContext(snapshot, quest);
-    const source = determineSource(quest, dependency, this.agentId);
-    const recommendations = await this.recommender.recommendForQuest(quest, readiness, dependency);
+  private async readQuestDetail(quest: QuestNode): Promise<QuestDetail> {
     const cone = await this.questReadPort.getQuestCone(quest.id);
     const requirements: RequirementNode[] = [];
     const criteria: CriterionNode[] = [];
     const evidence: EvidenceNode[] = [];
     const policies: PolicyNode[] = [];
 
-    if (cone?.value) {
+    const coverage = this.coverage
+      ? projectQuestCoverage(quest.id, cone, this.coverage(quest.id))
+      : undefined;
+    if (cone && coverage?.completeness !== 'unavailable') {
       for (const reqEntry of cone.value.requirements) {
         const critIds = reqEntry.criteria.map((c) => c.criterion.id);
         requirements.push({
@@ -508,21 +415,59 @@ export class AgentBriefingService {
       }
     }
 
+    return {
+      id: quest.id,
+      quest,
+      ...(coverage ? { coverage } : {}),
+      reviews: [],
+      decisions: [],
+      stories: [],
+      requirements,
+      criteria,
+      evidence,
+      policies,
+      documents: [],
+      comments: [],
+      timeline: [],
+    };
+  }
+
+  private async buildWorkSummaries(
+    quests: QuestNode[],
+    snapshot: GraphSnapshot,
+  ): Promise<AgentWorkSummary[]> {
+    const summaries = await Promise.all(quests.map(async (quest) => {
+      const readiness = await this.readiness.assess(quest.id, { transition: false });
+      const dependency = buildAgentDependencyContext(snapshot, quest);
+      const recommendations = await this.recommender.recommendForQuest(quest, readiness, dependency);
+      return {
+        quest: toAgentQuestRef(quest),
+        dependency,
+        nextAction: recommendations[0] ?? null,
+        semantics: buildQuestWorkSemantics({
+          detail: await this.readQuestDetail(quest),
+          readiness,
+          dependency,
+          recommendedActions: recommendations,
+          agentId: this.agentId,
+        }),
+      } satisfies AgentWorkSummary;
+    }));
+
+    summaries.sort((a, b) => a.quest.id.localeCompare(b.quest.id));
+    return summaries;
+  }
+
+  private async buildQuestCandidates(
+    quest: QuestNode,
+    snapshot: GraphSnapshot,
+  ): Promise<AgentNextCandidate[]> {
+    const readiness = await this.readiness.assess(quest.id, { transition: false });
+    const dependency = buildAgentDependencyContext(snapshot, quest);
+    const source = determineSource(quest, dependency, this.agentId);
+    const recommendations = await this.recommender.recommendForQuest(quest, readiness, dependency);
     const semantics = buildQuestWorkSemantics({
-      detail: {
-        id: quest.id,
-        quest,
-        reviews: [],
-        decisions: [],
-        stories: [],
-        requirements,
-        criteria,
-        evidence,
-        policies,
-        documents: [],
-        comments: [],
-        timeline: [],
-      },
+      detail: await this.readQuestDetail(quest),
       readiness,
       dependency,
       recommendedActions: recommendations,

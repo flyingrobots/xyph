@@ -6,6 +6,8 @@ import type { RoadmapQueryPort } from '../../src/ports/RoadmapPort.js';
 import { makeSnapshot, campaign, intent, quest, review, submission } from '../helpers/snapshot.js';
 import { makeObservationSessionDouble } from '../helpers/observation.js';
 import { AgentBriefingService } from '../../src/domain/services/AgentBriefingService.js';
+import { QuestCompletionEvaluator } from '../../src/domain/services/QuestCompletionEvaluator.js';
+import type { QuestCoverageProfile } from '../../src/domain/services/QuestCoverage.js';
 import type { QuestReadPort, QuestCone } from '../../src/ports/QuestReadPort.js';
 import { Requirement } from '../../src/domain/entities/Requirement.js';
 import { Criterion } from '../../src/domain/entities/Criterion.js';
@@ -153,6 +155,7 @@ function makeOperationalReadPortDouble(
     fetchEntityDetail,
   });
   const port = {
+    openSession: vi.fn().mockResolvedValue(session),
     openOperationalSession: vi.fn().mockResolvedValue(session),
   };
   return { port, session, fetchEntityDetail };
@@ -1112,4 +1115,89 @@ describe('AgentBriefingService', () => {
       }),
     );
   });
+
+  it.each(['failure last', 'failure first', 'policy past the limit', 'complete'] as const)(
+    'keeps assignment evidence consistent in briefing and next with the coverage profile (%s)',
+    async (scenario) => {
+      const agentId = 'agent.hal';
+      const assigned = makeQuestEntity({ assignedTo: agentId });
+      const requirement = new Requirement({
+        id: 'req:orders', description: 'Export orders', kind: 'functional', priority: 'must',
+      });
+      const criterion = new Criterion({
+        id: 'criterion:orders', description: 'Preserve order IDs', verifiable: true,
+      });
+      const passes = Array.from({ length: 97 }, (_, index) => new Evidence({
+        id: `evidence:${index + 1}`, kind: 'test', result: 'pass', producedAt: index + 1, producedBy: agentId,
+      }));
+      const failure = new Evidence({
+        id: 'evidence:98', kind: 'test', result: 'fail', producedAt: 98, producedBy: agentId,
+      });
+      const cone = (evidence: Evidence[]): QuestCone => ({
+        quest: assigned, requirements: [{ requirement, criteria: [{ criterion, evidence }] }], policies: [],
+      });
+      const complete = scenario === 'complete';
+      const visibleFailure = scenario === 'failure first';
+      const policyId = scenario === 'policy past the limit' ? 'policy:orders' : null;
+      const inventory = complete || policyId ? passes : [...passes, failure];
+      const visible = visibleFailure ? [failure, ...passes.slice(0, -1)] : passes;
+      const readIdentity = { accessorId: agentId, role: 'agent' } as const;
+      const questReadPort: QuestReadPort = {
+        async getQuestCone(id) {
+          if (id !== assigned.id) return null;
+          return { value: cone(visible), completeness: complete ? 'complete' : 'truncated', cursor: null, readIdentity };
+        },
+      };
+
+      // An older snapshot can omit completion or disagree with the current cone.
+      const node = quest(assigned);
+      if (scenario !== 'failure last') {
+        node.computedCompletion = new QuestCompletionEvaluator().evaluate(cone(complete ? [failure] : passes));
+      }
+      const serviceFor = (coverage?: QuestCoverageProfile) => new AgentBriefingService(
+        makeGraphWithHandoffs([]), makeRoadmap([assigned]), agentId,
+        makeOperationalReadPortDouble(makeSnapshot({ quests: [node] })).port,
+        questReadPort, makeDoctor(), coverage,
+      );
+
+      // Pin the legacy omission bug on exactly the same input as the guarded read.
+      if (scenario === 'failure last') {
+        const legacy = await serviceFor().buildBriefing();
+        expect(legacy.assignments[0]?.semantics).toMatchObject({
+          acceptanceCriteria: [{ id: criterion.id, state: 'unknown' }],
+          evidenceSummary: { verdict: 'satisfied', criterionCount: 1, satisfiedCount: 0 },
+        });
+      }
+      const service = serviceFor(questId => questId === assigned.id ? {
+        questId, readIdentity, policy: { id: policyId, provenance: 'fixture:orders' },
+        requirements: [{
+          id: requirement.id,
+          criteria: [{ id: criterion.id, evidenceIds: inventory.map(ev => ev.id) }],
+        }],
+      } : null);
+      const briefing = async () => (await service.buildBriefing()).assignments
+        .find(entry => entry.quest.id === assigned.id)?.semantics;
+      const next = async () => (await service.next()).candidates
+        .find(entry => entry.source === 'assignment' && entry.targetId === assigned.id)?.semantics;
+      for (const view of visibleFailure ? [next, briefing] : [briefing, next]) {
+        expect(await view(), view.name).toMatchObject({
+          kind: 'quest',
+          acceptanceCriteria: [{ id: criterion.id, state: complete ? 'satisfied' : 'unknown' }],
+          evidenceSummary: {
+            verdict: complete ? 'satisfied' : 'insufficient',
+            totalEvidence: visible.length,
+            criterionCount: 1,
+            satisfiedCount: complete ? 1 : 0,
+            coverage: {
+              verdict: complete ? 'SATISFIED' : 'INSUFFICIENT_EVIDENCE',
+              observedFailureIds: visibleFailure ? [failure.id] : [],
+              gaps: complete ? [] : expect.arrayContaining([
+                'truncated', policyId ? 'policy_gap' : 'inventory_mismatch',
+              ]),
+            },
+          },
+        });
+      }
+    },
+  );
 });

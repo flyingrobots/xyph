@@ -1,5 +1,5 @@
-import type { QuestReadPort, QuestCone } from '../../../ports/QuestReadPort.js';
-import type { BoundedRead, ReadIdentity } from '../../../ports/ReadTypes.js';
+import type { QuestReadPort, QuestCone, QuestConeRead } from '../../../ports/QuestReadPort.js';
+import type { ReadIdentity } from '../../../ports/ReadTypes.js';
 import type { GraphPort } from '../../../ports/GraphPort.js';
 import { Quest, type QuestType } from '../../../domain/entities/Quest.js';
 import { Policy } from '../../../domain/entities/Policy.js';
@@ -22,7 +22,7 @@ export class WarpQuestReadAdapter implements QuestReadPort {
     private readonly readIdentity: ReadIdentity,
   ) {}
 
-  public async getQuestCone(questId: string): Promise<BoundedRead<QuestCone> | null> {
+  public async getQuestCone(questId: string): Promise<QuestConeRead | null> {
     const graph = await this.graphPort.getGraph();
     const reader = typeof (graph as { worldline?: unknown }).worldline === 'function'
       ? graph.worldline()
@@ -70,6 +70,7 @@ export class WarpQuestReadAdapter implements QuestReadPort {
       originContext: typeof originContext === 'string' ? originContext : undefined,
     });
 
+    let incompleteInputs = false;
     let nodeCount = 1;
     const maxNodes = 100;
     let completeness: 'complete' | 'truncated' = 'complete';
@@ -88,7 +89,10 @@ export class WarpQuestReadAdapter implements QuestReadPort {
       if (!reqId.startsWith('req:')) continue;
 
       const reqProps = await reader.getNodeProps(reqId);
-      if (!reqProps) continue;
+      if (!reqProps) {
+        incompleteInputs = true;
+        continue;
+      }
       nodeCount++;
 
       const requirement = new Requirement({
@@ -112,7 +116,10 @@ export class WarpQuestReadAdapter implements QuestReadPort {
         if (!critId.startsWith('criterion:')) continue;
 
         const critProps = await reader.getNodeProps(critId);
-        if (!critProps) continue;
+        if (!critProps) {
+          incompleteInputs = true;
+          continue;
+        }
         nodeCount++;
 
         const criterion = new Criterion({
@@ -135,9 +142,14 @@ export class WarpQuestReadAdapter implements QuestReadPort {
           if (!evId.startsWith('evidence:')) continue;
 
           const evProps = await reader.getNodeProps(evId);
-          if (!evProps) continue;
+          if (!evProps) {
+            incompleteInputs = true;
+            continue;
+          }
           nodeCount++;
 
+          // Preserve the legacy fallback below, but never use an inferred clock for a guarded judgment.
+          if (typeof evProps['produced_at'] !== 'number') incompleteInputs = true;
           evidence.push(
             new Evidence({
               id: evId,
@@ -176,7 +188,10 @@ export class WarpQuestReadAdapter implements QuestReadPort {
         if (!policyId.startsWith('policy:')) continue;
 
         const polProps = await reader.getNodeProps(policyId);
-        if (!polProps || polProps['type'] !== 'policy') continue;
+        if (!polProps || polProps['type'] !== 'policy') {
+          incompleteInputs = true;
+          continue;
+        }
         nodeCount++;
 
         policies.push(
@@ -197,6 +212,7 @@ export class WarpQuestReadAdapter implements QuestReadPort {
         requirements,
         policies,
       },
+      ...(incompleteInputs ? { incompleteInputs } : {}),
       completeness,
       cursor: null,
       readIdentity: this.readIdentity,
